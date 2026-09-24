@@ -34,8 +34,11 @@ const R_LBL_ONE    = 96;   // 弦距低于此值 → 只显单行地址 (型号�
 // U24 (2026-09-23): 标签**切向占用**按朝向区分 — 左右两侧节点标签沿半径向外伸,
 // 切向只占文本高度; 上下方向节点标签横向铺开, 切向占整行宽。旧模型一律按行宽要空间
 // → 大环被顶到 R=1155, fit 0.53, 9px 字号上屏 4.8px (用户反馈"距离太大/很稀疏")。
-const R_TANG_H2    = 34;   // 侧向节点·双行标签 切向占用 (两行高度)
-const R_TANG_H1    = 20;   // 侧向节点·单行标签 切向占用 (一行高度)
+// ⚠️ U28 修正: 侧向节点标签"只占行高"只成立于**跨环**(径向)邻居; **同环相邻**的两个节点
+// 标签同半径水平排开 → 切向占的仍是**整行宽** (旧模型按行高要空间 → 同环标签必然互压, 被
+// 精确去重逐个藏掉, 实测 17/35 被藏)。因此同环切向需求 = 标签行宽 (所有朝向一致)。
+const R_TANG_H2    = 96;   // (保留常量名; 值 = 双行标签行宽, 与 R_LBL_ONE 同口径)
+const R_TANG_H1    = 56;   // 单行标签行宽 (= R_LBL_MIN)
 // U21-2 (2026-09-21 用户裁定, 附实测对比图): 扇区权重指数 —
 //   第 1 环 α=0.5 (平方根平滑): "网关周围一圈"观感均匀 (子树大的中继不再独占 300°);
 //   更深层 α=1.0 (按子树规模): 保紧凑 (纯平滑会让深层中继的子设备挤进小扇区 → 环半径胀 35%)
@@ -547,13 +550,27 @@ reg('topo', function(){
       if(sideNode(a)) return mode>=2?R_TANG_H2:(mode===1?R_TANG_H1:R_GAP_NODE);
       return mode>=2?R_LBL_ONE:(mode===1?R_LBL_MIN:R_GAP_NODE);
     };
-    var modeFor=function(a,avail){                       // 可用切向空间 → 允许的标签模式
-      if(!isRtr(a)&&avail<R_LBL_MIN) return 0;           // 终端: 放不下就隐藏
-      if(sideNode(a)) return avail>=R_TANG_H2?2:(avail>=R_TANG_H1?1:(isRtr(a)?1:0));
-      return avail>=R_LBL_ONE?2:(avail>=R_LBL_MIN?1:(isRtr(a)?1:0));
+    // U28 (2026-09-24 用户: "可以的话所有节点都显示地址"): 一律优先给**单行地址** —
+    // 只有弦距实在放不下 (<R_LBL_MIN / 侧向 <R_TANG_H1) 才隐藏, 由精确去重兜底;
+    // 路由/协调器不再特殊对待 (此前终端在大网络里默认无标签)
+    // ⚠️ U28 关键修正: **布局阶段永不"因空间不足而隐藏标签"** (返回 0) — 曾允许 → 迭代把挤的
+    // 节点降级 → 需求变小 → 半径反而缩小 → 更多降级 = 一路降到底 (实测 minChord 卡在节点保底
+    // 34px, 10/22 标签被藏)。现在布局一律**按单行地址预留空间** (不够就把环撑大), 真正的碰撞
+    // 只由 dedupeLabels() 用真实包围盒裁决 → 单一真相源 + 标签优先级最高。
+    var modeFor=function(a,avail){
+      if(tree.dense) return 1;
+      if(sideNode(a)) return avail>=R_TANG_H2?2:1;
+      return avail>=R_LBL_ONE?2:1;
     };
     var req={}, mode={};
-    for(aid in rendered){ req[aid]= tree.dense?R_GAP_DENSE:R_GAP_SPARSE; mode[aid]= tree.dense?1:2; }
+    // U28 (用户: "所有节点都显示地址"): **初始按单行地址要空间** (侧向只需行高 R_TANG_H1),
+    // 迭代中有富余才升级双行 (地址+型号)。此前初始给"双行/32 稀疏" → 挤的节点被判"放不下"降级
+    // 后需求变小 → 半径不再增长 → 收敛到"干脆藏掉" (实测只有 18/35 显示地址)。
+    for(aid in rendered){
+      var sd=Math.abs(Math.cos(ang[aid]||0))>0.7;
+      req[aid]= sd?R_TANG_H1:R_LBL_MIN;
+      mode[aid]=1;
+    }
     var r={}, ringGapUsed={};
     var allocRadii=function(){
       r={}; if(tree.root!=null)r[tree.dep[tree.root]]=0;
@@ -604,12 +621,15 @@ reg('topo', function(){
     (function(){
       var gb=document.getElementById('cy-graph'); if(!gb)return;
       var gh=gb.clientHeight||0, gw=gb.clientWidth||0; if(gh<90||gw<90)return;
-      var MIN_FIT=0.85, PAD=70;                      // 目标最小缩放 / 标签与留白余量(px)
+      var MIN_FIT=0.45, PAD=70;   // U28: 0.85→0.60 — 用户要"尽量显示全部地址", 上限不再压掉标签                      // 目标最小缩放 / 标签与留白余量(px)
       var R_MAX=Math.max(80, Math.min((gh/MIN_FIT-PAD)/2, (gw/MIN_FIT-PAD)/2));
       var saved={}; for(var kk3 in req){saved[kk3]=req[kk3]; req[kk3]=R_GAP_NODE;}
       allocRadii();
       var rNodeMax=0; for(var kn in r) if(r[kn]>rNodeMax)rNodeMax=r[kn];
-      for(var kr in saved) req[kr]=saved[kr];
+      // ⚠️ 必须**同时还原 r** — 上面那次 allocRadii 用 req=34 覆盖了 r; 只还原 req 会让实际
+      // 生效的半径变成"节点保底"(实测 minChord 恒 34, 标签被挤掉 10/22; 且掩盖了所有标签参数)
+      for(var kk4 in saved){ req[kk4]=saved[kk4]; }
+      allocRadii();
       var rMax=0; for(var km in r) if(r[km]>rMax)rMax=r[km];
       var cap=Math.max(R_MAX, rNodeMax);
       if(rMax>cap){
@@ -719,10 +739,10 @@ reg('topo', function(){
         // 与布局的预留口径不一致 (布局按双行留空间 / 这里降级成单行 → 图被白撑大)
         var m2=(tree.lblMode&&tree.lblMode[aid]!=null)?tree.lblMode[aid]:(tree.dense?1:2);
         // 稳定版安全网: 该时刻环上挤了 → **只降级不升级** (布局按常规结构预留的空间, 时刻态可能更挤)
-        var side2=Math.abs(Math.cos(m.th))>0.7;
-        var allow=(side2?(chord>=R_TANG_H2?2:(chord>=R_TANG_H1?1:0))
-                       :(chord>=R_LBL_ONE?2:(chord>=R_LBL_MIN?1:0)));
-        if(allow<m2)m2=allow;
+        // U28: **单一真相源** — 模式由布局阶段定 (它同时决定半径), 这里直接执行。
+        // 曾在这里用弦距再复核一遍 → 与布局口径不一致 (布局按"预留"算、这里按"实际"算)
+        // → 反复互相降级, 实测 17/35 标签被藏; 真正的碰撞由 dedupeLabels() 用真实包围盒兜底。
+        void chord;
         var hide=(m2===0);
         var oneLine=(m2<2);
         var s='0x'+aid.toString(16).toUpperCase().padStart(4,'0');
