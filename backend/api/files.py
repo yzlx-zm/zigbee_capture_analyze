@@ -49,20 +49,22 @@ def _task_update(task_id: str, **fields) -> None:
         task.update(fields)
 
 
-def _precompute_topology_async() -> None:
-    """U23 (2026-09-22): 导入完成后后台预计算主 PAN 的拓扑 events 结果。
+def _precompute_topology(task_id: str | None = None) -> None:
+    """U23 (2026-09-22) + U27 (2026-09-24): 预计算主 PAN 的拓扑 events 结果。
 
-    拓扑页请求的永远是"全量 + 无时间窗"(时间游标在前端过滤) → 可预计算并命中缓存,
-    用户首次进拓扑页从 ~20s (冷算) 降到 <1s, 且不再有 CPU 突发把其它请求拖住。
-    失败静默 (预计算不是导入的必要环节); 大包计算期间其它请求排队等待属预期。
+    拓扑页请求的永远是"全量 + 无时间窗"(时间游标在前端过滤) → 预计算后页面命中缓存。
+    **U27 变更**: 原为导入完成后另起后台线程 (用户随即切到拓扑页时会**等这一次计算** —
+    实测"从导入页切到拓扑页要加载很多"), 现改为**在导入任务内同步完成** (任务态显示
+    "准备拓扑…"), 代价 = 导入完成晚 ~1s(小包)~20s(百万帧), 收益 = 之后任何一次进拓扑页秒开。
+    失败静默 (预计算不是导入的必要环节)。
     """
-    def _work() -> None:
-        try:
-            from .topology import events_payload   # 延迟导入 (topology 依赖本模块)
-            events_payload(None, None, None)
-        except Exception:
-            pass
-    threading.Thread(target=_work, daemon=True, name="topo-precompute").start()
+    try:
+        if task_id:
+            _task_update(task_id, stage="准备拓扑 (预计算, 便于拓扑页秒开)", percent=99)
+        from .topology import events_payload   # 延迟导入 (topology 依赖本模块)
+        events_payload(None, None, None)
+    except Exception:
+        pass
 
 
 def _start_import(fn) -> dict:
@@ -79,8 +81,9 @@ def _start_import(fn) -> dict:
         global _import_running
         try:
             result = fn(task_id)
+            # U27: 在任务内同步预计算拓扑 (此前是"完成后另起线程" → 用户马上切拓扑页会等这次计算)
+            _precompute_topology(task_id)
             _task_update(task_id, status="done", stage="完成", percent=100, result=result)
-            _precompute_topology_async()   # U23: 预计算拓扑 (拓扑页首屏 ~20s → <1s)
         except Exception as e:
             _task_update(task_id, status="error", stage="失败", error=str(e))
         finally:

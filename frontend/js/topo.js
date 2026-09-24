@@ -101,6 +101,7 @@ reg('topo', function(){
       +'<div class="lp-row"><span class="lp-ic">◉</span> 放射: 圆心=协调器, 半径=跳数</div>'
       +'<div class="lp-row"><span class="lp-ic">⌀</span> 最外圈 = 无链路证据 (未关联)</div>'
       +'<div class="lp-row"><span class="lp-ic">⊞</span> 终端聚合 ×N (点击徽章展开/收起; 顶栏 ⊞ 聚合 手动开关)</div>'
+      +'<div class="lp-row"><span class="lp-ic">🏷</span> 标签: 一屏放不下时**按环从内到外**保留, 其余 hover 查看 (不重叠优先)</div>'
       +'<div class="lp-title mt-1">状态</div>'
       +'<div class="lp-row"><span class="lp-ic">🔄</span> 重连中 (淡橙)</div>'
       +'<div class="lp-row"><span class="lp-ic">💤</span> 休眠 (灰半透明)</div>'
@@ -653,9 +654,11 @@ reg('topo', function(){
   }
 
   // 应用放射布局 (keepZoom/keepPan 非空 = 数据刷新时保留用户视野, 与列式同语义)
+  var topoTree=null;   // U27: 最近一次布局用的树 (标签去重需要环深度)
   function applyRadialLayout(keepZoom, keepPan, treeIn){
     var d=topoData||S.topo; if(!cy||!d)return null;
     var tree=treeIn||buildRadialTree(d);
+    topoTree=tree;
     var gap=tree.dense?R_GAP_DENSE:R_GAP_SPARSE;
     var res=computeRadialPositions(tree,gap,R_RING_GAP);
     var positions={};
@@ -756,10 +759,16 @@ reg('topo', function(){
       if(to<0.5)return;
       vis.push(n);
     });
-    var pri=function(n){var dt=n.data('device_type')||'unknown';
-      return dt==='coordinator'?0:(dt==='router'?1:2);};
-    vis.sort(function(a,b){var d=pri(a)-pri(b); if(d!==0)return d;
-      return (+a.data('aid'))-(+b.data('aid'));});
+    // 优先级 (U27 用户问"为什么有的有短 id 有的没有"→ 让保留下来的子集**有规律**):
+    //   ① 协调器 ② 环深度小的先保 (靠中心先有标签) ③ 同级按地址升序
+    // 被挤掉的不是"不重要", 而是"这一屏放不下" — 地址随时可在 tooltip 看到
+    var depOf={}; (topoTree&&topoTree.dep)||{};
+    vis.sort(function(a,b){
+      var da=(a.data('aid')===0)?-1:((topoTree&&topoTree.dep[a.data('aid')]!=null)?topoTree.dep[a.data('aid')]:99);
+      var db=(b.data('aid')===0)?-1:((topoTree&&topoTree.dep[b.data('aid')]!=null)?topoTree.dep[b.data('aid')]:99);
+      if(da!==db)return da-db;
+      return (+a.data('aid'))-(+b.data('aid'));
+    });
     var kept=[];
     for(var i=0;i<vis.length;i++){
       var n=vis[i], bb=n.boundingBox(), clash=false;
