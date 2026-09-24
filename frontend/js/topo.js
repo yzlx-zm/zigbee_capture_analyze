@@ -29,7 +29,7 @@ const R_RING_GAP   = 132;  // 相邻跳数环的半径增量 (U24: 120→132)
 const R_GAP_SPARSE = 96;   // 双行标签 (地址+型号) 环上最小弦距 (= R_LBL_ONE, 口径一致)
 const R_GAP_DENSE  = 56;   // 单行地址 环上最小弦距
 const R_GAP_NODE   = 34;   // 标签隐藏 (仅 tooltip) 时的节点最小弦距 (节点本体 22~32px)
-const R_LBL_MIN    = 46;   // 弦距低于此值 → 非路由节点标签隐藏 (仅 tooltip)
+const R_LBL_MIN    = 56;   // 弦距低于此值 → 非路由节点标签隐藏 (仅 tooltip)
 const R_LBL_ONE    = 96;   // 弦距低于此值 → 只显单行地址 (型号进 tooltip)
 // U24 (2026-09-23): 标签**切向占用**按朝向区分 — 左右两侧节点标签沿半径向外伸,
 // 切向只占文本高度; 上下方向节点标签横向铺开, 切向占整行宽。旧模型一律按行宽要空间
@@ -596,6 +596,32 @@ reg('topo', function(){
       if(!changed)break;
     }
     allocRadii();   // 用收敛后的 req 定稿半径
+    // ═══ U26 (2026-09-24 用户反馈"还是太小") : 可读性半径上限 ═══
+    // 目标: 默认 fit 缩放 ≥ MIN_FIT (屏上字号才看得清)。半径上限 = 容器尺寸允许值;
+    // **下限 = 全部标签隐藏时所需的半径** (保证节点本体不重叠 — 牺牲标签, 不牺牲节点可辨)。
+    // 超限则整体等比缩小 → 标签 pass 会按真实弦距自动降级 (单行/隐藏) → tooltip 兜底。
+    (function(){
+      var gb=document.getElementById('cy-graph'); if(!gb)return;
+      var gh=gb.clientHeight||0, gw=gb.clientWidth||0; if(gh<90||gw<90)return;
+      var MIN_FIT=0.85, PAD=70;                      // 目标最小缩放 / 标签与留白余量(px)
+      var R_MAX=Math.max(80, Math.min((gh/MIN_FIT-PAD)/2, (gw/MIN_FIT-PAD)/2));
+      var saved={}; for(var kk3 in req){saved[kk3]=req[kk3]; req[kk3]=R_GAP_NODE;}
+      allocRadii();
+      var rNodeMax=0; for(var kn in r) if(r[kn]>rNodeMax)rNodeMax=r[kn];
+      for(var kr in saved) req[kr]=saved[kr];
+      var rMax=0; for(var km in r) if(r[km]>rMax)rMax=r[km];
+      var cap=Math.max(R_MAX, rNodeMax);
+      if(rMax>cap){
+        var scl=cap/rMax; for(var ks in r) r[ks]=r[ks]*scl; tree.rCap=scl;
+        // ⚠️ 等比缩小会连**环间距**一起缩 (实测缩到 ~40px 时跨环标签互相压: 2 处真重叠) →
+        // 缩小后按深度升序强制环间距下限 (节点半高 + 标签高 + 余量 ≈ 62px)
+        var MIN_RING_AFTER=62, dk=Object.keys(r).map(Number).sort(function(x,y){return x-y;});
+        for(var di2=1;di2<dk.length;di2++){
+          var need2=(r[dk[di2-1]]||0)+MIN_RING_AFTER;
+          if(r[dk[di2]]<need2)r[dk[di2]]=need2;
+        }
+      }
+    })();
     tree.lblMode=mode;   // 供标签 pass 使用 (与布局同一口径, 避免"布局按双行预留/显示却单行")
     var pos={}, meta={};
     for(aid in rendered){
@@ -657,6 +683,7 @@ reg('topo', function(){
     cy.layout({name:'preset',positions:positions,fit:true,padding:40}).run();
     if(keepZoom!=null){cy.zoom(keepZoom);cy.pan(keepPan);}
     applyRadialLabels(tree, res);
+    dedupeLabels();
     document.getElementById('off-label').style.display='none';
     return {tree:tree,res:res,badges:badges};
   }
@@ -716,6 +743,36 @@ reg('topo', function(){
         }
       }
     }
+  }
+
+  // U26: 标签**精确去重** — 用 Cytoscape 真实包围盒兜底 (弦距模型在跨环/朝向边界会漏判;
+  // 实测留下 1-2 对真重叠且对所有布局参数不敏感)。贪心 + 优先级: 协调器 > 路由 > 其它,
+  // 同级按 aid 升序; 被判重叠的标签降级为 tooltip。
+  function dedupeLabels(){
+    var vis=[];
+    cy.nodes().forEach(function(n){
+      if(n.data('is_badge'))return;
+      var to=parseFloat(n.style('text-opacity')); if(isNaN(to))to=1;
+      if(to<0.5)return;
+      vis.push(n);
+    });
+    var pri=function(n){var dt=n.data('device_type')||'unknown';
+      return dt==='coordinator'?0:(dt==='router'?1:2);};
+    vis.sort(function(a,b){var d=pri(a)-pri(b); if(d!==0)return d;
+      return (+a.data('aid'))-(+b.data('aid'));});
+    var kept=[];
+    for(var i=0;i<vis.length;i++){
+      var n=vis[i], bb=n.boundingBox(), clash=false;
+      for(var j=0;j<kept.length;j++){
+        var kb=kept[j].bb;
+        var ox=Math.min(bb.x2,kb.x2)-Math.max(bb.x1,kb.x1);
+        var oy=Math.min(bb.y2,kb.y2)-Math.max(bb.y1,kb.y1);
+        if(ox>3&&oy>3){clash=true;break;}
+      }
+      if(clash)n.style('text-opacity',0);
+      else kept.push({n:n,bb:bb});
+    }
+    return vis.length-kept.length;
   }
 
   // 布局 UI 同步 (select 值 + 待定区标签)
@@ -1599,7 +1656,11 @@ reg('topo', function(){
     if(!bp)return;
     try{
       var h=localStorage.getItem('topoBpHeight');
-      if(h&&parseFloat(h)>40){bp.style.height=h+'px';bp.style.maxHeight=h+'px';}
+      // ⚠️ 恢复高度上限 = 视口 45% (曾把面板拖到 457px → 绘图区只剩 360px, fit 缩到 0.70 → 字号 6px)
+      if(h&&parseFloat(h)>40){
+        var hv=Math.min(parseFloat(h), Math.round(window.innerHeight*0.45));
+        bp.style.height=hv+'px'; bp.style.maxHeight=hv+'px';
+      }
       if(localStorage.getItem('topoBpCollapsed')==='1')bp.classList.add('bp-collapsed');
     }catch(e){}
     bpSyncTog();

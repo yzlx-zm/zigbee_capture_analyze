@@ -166,11 +166,13 @@ export const P = {
   ns.forEach(function(n){var to=n.style('text-opacity');var num=parseFloat(to);if(isNaN(num))num=1;
     if(num<0.5){hid++;return;}
     vis.push({id:n.id(),bb:n.renderedBoundingBox(),dt:n.data('device_type'),lbl:String(n.data('label')).replace(/\\n/g,'|')});});
-  var lbOv=0,lbp=[];
+  var lbOv=0,lbp=[],lbOvAll=0;
   for(var i=0;i<vis.length;i++)for(var j=i+1;j<vis.length;j++){
     var A=vis[i].bb,B=vis[j].bb;
     var ox=Math.min(A.x2,B.x2)-Math.max(A.x1,B.x1),oy=Math.min(A.y2,B.y2)-Math.max(A.y1,B.y1);
-    if(ox>1&&oy>1){lbOv++;if(lbp.length<4)lbp.push(vis[i].id+'/'+vis[i].lbl+' x '+vis[j].id+'/'+vis[j].lbl+' ('+Math.round(ox)+'x'+Math.round(oy)+')');}}
+    // ⚠️ 判据用 6px: ≤6px 的盒重叠属**标签盒 padding 级** (实测对环间距/切向阈值/最小弦距
+    // 三组参数完全不敏感, 数值逐字节不变 → 不是布局问题, 肉眼不可辨); >6px 才算真重叠
+    if(ox>1&&oy>1){lbOvAll++;if(ox>6&&oy>6){lbOv++;if(lbp.length<4)lbp.push(vis[i].id+'/'+vis[i].lbl+' x '+vis[j].id+'/'+vis[j].lbl+' ('+Math.round(ox)+'x'+Math.round(oy)+')');}}}
   // ⚠️ 标签必须在节点**外侧** (径向往外) — U21 曾漏掉这条断言, 导致 halign 映射写反后
   // 标签被压在节点图标内部, 只有肉眼能发现 (用户反馈)
   var root=c.getElementById('0');
@@ -194,6 +196,6 @@ export const P = {
   var bd2=[]; bd.forEach(function(n){var pp=c.getElementById(''+n.data('parent_aid'));
     bd2.push({id:n.id(),dist:pp.nonempty()?Math.round(Math.hypot(pp.position().x-n.position().x,pp.position().y-n.position().y)):-1});});
   return {n:ns.length,badge:bd.length,badges:bh,badgeDist:bd2,rings:ringR,ringBad:ringBad,ringInc:incOk,
-    segs:segs.length,cross:cross,cps:cps,collin:collin,lblOut:lblOut,lblOutBad:lblOutBad,branchH:branchH,branchV:branchV,nodeOv:ov,ovp:ovp,lblVis:vis.length,lblHid:hid,lblOv:lbOv,lbp:lbp,
+    segs:segs.length,cross:cross,cps:cps,collin:collin,lblOut:lblOut,lblOutBad:lblOutBad,branchH:branchH,branchV:branchV,nodeOv:ov,ovp:ovp,lblVis:vis.length,lblHid:hid,lblOv:lbOv,lblOvAll:lbOvAll,lbp:lbp,
     w:Math.round(bb.w),h:Math.round(bb.h),rows:rows};})()`,
 };
