@@ -22,3 +22,7 @@ analyze_another/
 
 # AI 数据集导出产物 (18MB 级, 可由 scripts/export_ai_dataset.py 重新生成, 不入库)
 exports/
+
+# 用户数据 / 本地环境 (2026-10-10 基线)
+cases/
+*.code-workspace
