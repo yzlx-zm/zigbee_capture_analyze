@@ -1,6 +1,6 @@
 // topo.js — 拓扑页面模块 (ES module)
 // reg('topo',...) 回调体 + 全部拓扑渲染/布局/事件逻辑
-import { S, A, sb, fmtTs, markDataVersion } from './state.js?v=20261201a';
+import { S, A, sb, fmtTs, markDataVersion } from './state.js?v=20261201b';
 
 // ── 模块私有变量 (不可被其他模块 import) ──
 let cy = null, topoData = null, hlNode = null;
@@ -61,7 +61,20 @@ const R_TANG_H1    = 56;   // 单行标签行宽 (= R_LBL_MIN)
 const R_ALPHA_L1   = 0.5;
 const R_ALPHA_DEEP = 1.0;
 
+// ═══ R5-2 (2026-12-01 用户反馈: "只出现一条或少量消息的设备也渲染了, 感觉不集中") ═══
+// ① 孤儿弧段: 无链路证据的设备不再铺满整圈, 聚成底部一段紧凑弧
+const R_OARC_CENTER = Math.PI/2;            // 弧段中心角 = 正下方 (避开顶部时间条)
+const R_OARC_MIN    = Math.PI*14/180;       // 最小弧宽 14° (1~2 个孤儿时也要成一簇, 不铺开)
+const R_OARC_MAX    = Math.PI/2;            // 最大弧宽 90° (再多就分层, 不绕回两侧)
+// ② 稀疏设备弱化: **布局上挂不到树** 且 **帧数 ≤ 此值** → 缩小淡化 (实心证据不足, 不该抢主视觉)
+//    只按帧数不按证据判定会把"短暂出现但确有链路证据"的设备误伤 → 两个条件同时满足才弱化
+const R_SPARSE_SEEN = 20;
+
 reg('topo', function(){
+  // R6 (2026-12-01): 路由代际 — 异步回调入口先比对, 切走后整个回调丢弃。
+  // ⚠️ 必须挡整个回调: cy/topoData/topoCacheKey 是模块级共享, 迟到回调即使不写 DOM
+  // 也会把旧数据覆盖进当前页面的实例。
+  var myGen = window.__rtGen;
   // 页面重建清理: 旧 cy 实例绑定已移除的容器, 必须销毁; 播放/防抖定时器同步停
   if(cy){cy.destroy();cy=null;}
   focusAid=null;  // U13-B: 页面重建退出聚焦
@@ -116,7 +129,8 @@ reg('topo', function(){
       +'<div class="lp-row"><span class="edge-demo parent"></span> 父链路 (poll/入网/下行证据)</div>'
       +'<div class="lp-title mt-1">布局 (U21)</div>'
       +'<div class="lp-row"><span class="lp-ic">◉</span> 放射: 圆心=协调器, 半径=跳数</div>'
-      +'<div class="lp-row"><span class="lp-ic">⌀</span> 最外圈 = 无链路证据 (未关联)</div>'
+      +'<div class="lp-row"><span class="lp-ic">⌀</span> 最外弧段 = 无链路证据 (未关联, 聚在底部)</div>'
+      +'<div class="lp-row"><span class="lp-ic">·</span> 小灰点 = 帧数极少且无链路证据 (证据不足, 弱化)</div>'
       +'<div class="lp-row"><span class="lp-ic">⊞</span> 终端聚合 ×N (点击徽章展开/收起; 顶栏 ⊞ 聚合 手动开关)</div>'
       +'<div class="lp-row"><span class="lp-ic">🏷</span> 标签: 一屏放不下时**按环从内到外**保留, 其余 hover 查看 (不重叠优先)</div>'
       +'<div class="lp-title mt-1">状态</div>'
@@ -208,6 +222,12 @@ reg('topo', function(){
     if(t1!=null) params.push('time_end='+t1);
     var url='/api/topology/events'+(params.length?'?'+params.join('&'):'');
     A.get(url).then(function(d){
+      if(!window.__rtAlive(myGen)){
+        // R6: 已切走 → 丢弃; 但遮罩计时器是本页创建的, 必须顺手清掉 —
+        // 否则每次切页都漏一个 setInterval (重复进入拓扑页会累积)
+        if(topoLoadTimer){clearInterval(topoLoadTimer);topoLoadTimer=null;}
+        return;
+      }
       expandedClusters={};   // U21: 数据重载 (换素材/换 PAN/重置) → 聚合展开状态归零
       topoData=d; S.topo=d;
       topoCacheKey=curTopoKey(panVal, t0, t1);   // R5: 记下这份数据对应的过滤条件
@@ -216,6 +236,10 @@ reg('topo', function(){
       hideTopoLoading();
     }).catch(function(e){
       console.error('loadData error:',e);
+      if(!window.__rtAlive(myGen)){
+        if(topoLoadTimer){clearInterval(topoLoadTimer);topoLoadTimer=null;}   // R6: 同 then 分支, 防计时器泄漏
+        return;
+      }
       document.getElementById('tinfo').textContent='数据加载失败';
       hideTopoLoading();
     });
@@ -686,17 +710,26 @@ reg('topo', function(){
       var maxRR=0;
       for(aid in pos){var _r=Math.sqrt(pos[aid].x*pos[aid].x+pos[aid].y*pos[aid].y);if(_r>maxRR)maxRR=_r;}
       var baseR=maxRR+ringGap;
-      // 孤儿数 ≤ 单环容量 → 整圈均分 (避免少数孤儿挤在相邻槽位);
-      // 超出则按槽位分多环 (每环 +ringGap), 奇偶环错半格避让径向对齐
+      // ═══ R5-2 (2026-12-01 用户反馈"只出现一两帧的设备感觉不集中") ═══
+      // 旧实现: 孤儿**一律铺满整圈** (按数量均分 360°) → 6 个孤儿每隔 60° 一个,
+      // 最外圈平均弧长 996px (正常环 51px), 视觉上一整圈空着几个孤点。
+      // 新实现: 聚成**底部一段紧凑弧**, 按实际所需弦距排; 数量超出单弧容量才分层。
+      // ⚠️ 弧段中心放底部 (正下方), 避开顶部时间条; 半宽不超过 90° 保证不绕回两侧
       var cap=Math.max(6,Math.floor(2*Math.PI*baseR/gap));
-      var per=(tree.orphan.length<=cap)?tree.orphan.length:cap;
+      var needArc=Math.min(tree.orphan.length,cap)*gap/baseR;      // 所需弧长 (弧度)
+      var arcW=Math.min(Math.PI,R_OARC_MAX,Math.max(R_OARC_MIN,needArc));  // 弧宽 (夹在上下限)
+      var arcC=R_OARC_CENTER;                                       // 弧段中心角 (= 正下方)
       for(i=0;i<tree.orphan.length;i++){
-        var oi=Math.floor(i/per), k2=i%per;
-        var th2=start+(k2+0.5)/per*2*Math.PI+(oi%2?Math.PI/per:0);
-        var R2=baseR+oi*ringGap;
+        var oi2=Math.floor(i/cap), k2=i%cap;
+        var cnt=Math.min(cap,tree.orphan.length-oi2*cap);            // 本层实际个数
+        var th2=arcC+((cnt>1)?((k2+0.5)/cnt-0.5)*arcW:0);            // 弧内均分 (中点居中)
+        var R2=baseR+oi2*ringGap;
         pos[tree.orphan[i]]={x:R2*Math.cos(th2),y:R2*Math.sin(th2)};
-        meta[tree.orphan[i]]={r:R2,th:th2,dep:null,orphan:true};
+        // oarc = 该点所属弧段的起止角 (标签对齐/遮挡判断用); 单点弧 = 自身角度
+        meta[tree.orphan[i]]={r:R2,th:th2,dep:null,orphan:true,
+          arcA:arcC-arcW/2, arcB:arcC+arcW/2};
       }
+      tree.oarc={baseR:baseR,arcW:arcW,arcC:arcC,n:tree.orphan.length};
     }
     return {pos:pos,meta:meta,r:r,need:ringGapUsed,ang:ang,gapUsed:gap};
   }
@@ -734,6 +767,41 @@ reg('topo', function(){
     cy.layout({name:'preset',positions:positions,fit:true,padding:40}).run();
     if(keepZoom!=null){cy.zoom(keepZoom);cy.pan(keepPan);}
     applyRadialLabels(tree, res);
+    // ═══ R5-2 (2026-12-01 实测发现): 含标签的 fit-to-view ═══
+    // 问题: cy 的 fit 只按**节点本体**算框, 不含标签 → 外圈标签 (向外侧伸) 被画布裁掉。
+    //       92 节点素材实测 15~17 个节点/标签越界。
+    // ⚠️ 时机陷阱: 此刻底部面板 (路由路径链) 还没渲染 → 画布是"高"的 (769px);
+    //    等 renderRoutePaths 撑开面板后画布只剩 597px → 按当时尺寸算的缩放就不够了。
+    //    所以必须**等一帧 + 面板渲染完**再量。用 rAF 双跳把这段排到当前同步渲染之后。
+    // ⚠️ 有 keepZoom (数据刷新/拖游标) 时不动视野 — 用户已经在看某个局部, 重 fit 会跳走。
+    if(keepZoom==null){
+      requestAnimationFrame(function(){ requestAnimationFrame(function(){
+        try{
+          var gb2=document.getElementById('cy-graph'); if(!gb2||!cy)return;
+          // ⚠️ renderedBoundingBox 返回**相对容器**的坐标 (不是视口坐标), 容器尺寸也要用
+          // clientWidth/Height (不含边框)。曾混用 getBoundingClientRect 的视口坐标 → 基准错,
+          // 越界判断全部失真 (实测缩放已到位却仍报 9 个越界)。
+          var bb=cy.elements().renderedBoundingBox({includeLabels:true,includeOverlays:false});
+          var pad3=16;
+          var needW=bb.w+pad3*2, needH=bb.h+pad3*2;
+          var availW=gb2.clientWidth, availH=gb2.clientHeight;
+          if(needW<=0||needH<=0||availW<=0||availH<=0)return;
+          if(needW>availW||needH>availH){
+            var k=Math.min(availW/needW, availH/needH);
+            if(k<1&&isFinite(k)&&k>0.1){
+              cy.zoom({level:cy.zoom()*k, renderedPosition:{x:availW/2,y:availH/2}});
+              cy.pan(cy.pan());   // 立即重绘
+            }
+          }
+          // 缩完重新居中 (缩放锚点固定在中心, 但内容可能偏)
+          var bb2=cy.elements().renderedBoundingBox({includeLabels:true});
+          var offX=(bb2.x1+bb2.x2)/2-availW/2, offY=(bb2.y1+bb2.y2)/2-availH/2;
+          if(Math.abs(offX)>2||Math.abs(offY)>2){
+            var pan=cy.pan(); cy.pan({x:pan.x-offX, y:pan.y-offY});
+          }
+        }catch(e){ /* 视野适配失败不影响主流程 */ }
+      }); });
+    }
     dedupeLabels();
     document.getElementById('off-label').style.display='none';
     return {tree:tree,res:res,badges:badges};
@@ -780,7 +848,8 @@ reg('topo', function(){
         if(!hide&&!oneLine&&n.data('model_id'))s+='\n'+n.data('model_id');
         if(n.data('stale'))s+=' ⏳';
         n.data('label',s);
-        n.style('text-opacity',hide?0:1);
+        // R5-2: 稀疏节点地址也淡化 (与节点本体一致) — 曾写死 1 → 节点灰了地址还是全黑, 抢视觉
+        n.style('text-opacity',hide?0:(n.data('sparse')?0.55:1));
         // 外侧: 左/右半 → 水平对齐; 上/下 → 垂直对齐
         // ⚠️ Cytoscape 语义实测 (2026-09-21, 最小图探针): text-halign 'left' = 标签在节点**左侧**,
         // 'right' = 右侧; 且 text-margin-x/y **恒按屏幕方向偏移** (+x 右 / +y 下), 不随对齐翻转 —
@@ -962,6 +1031,9 @@ reg('topo', function(){
         }
       }
     }
+    // R5-2: 孤儿查表 (稀疏判定用) — 避免每个节点都 indexOf (O(n²))
+    var isOrphanSet={};
+    for(var _oi=0;_oi<rTree.orphan.length;_oi++)isOrphanSet[rTree.orphan[_oi]]=true;
     for(var i=0;i<ns.length;i++){
       var n=ns[i]; var aid=n.aid;
       if(focusSet&&!focusSet[aid])continue;  // 聚焦: 非链路链节点不渲染
@@ -985,6 +1057,12 @@ reg('topo', function(){
       var mv=mvState[aid]||'ok';
       var stIcon={rejoin:'🔄',left:'⛻',nogap:'⏳'}[mv]||'';
       var mvCls=mv==='rejoin'?'rejoining':(mv==='left'?'offline':(mv==='nogap'?'moment-silent':''));
+      // R5-2 (2026-12-01): 稀疏设备 = **挂不到树** (无链路证据/父不在集) 且 帧数 ≤ R_SPARSE_SEEN
+      // → 缩小淡化, 不抢主视觉。两个条件同时满足才弱化: 有真实父链路证据的设备即便帧数少也照常显示
+      // (避免把"短暂出现但确实属于该网络"的设备误伤)。
+      // ⚠️ 用查表而不是 indexOf: 节点多时 indexOf 是 O(n²) (2825 节点实测会卡)
+      var isOrphan=!!isOrphanSet[aid];
+      var isSparse=isOrphan&&((n.seen||0)<=R_SPARSE_SEEN);
       cyNodes.push({
         data:{id:''+aid,
           label:'0x'+aid.toString(16).toUpperCase().padStart(4,'0')+(stIcon&&!dense?' '+stIcon:'')+(model&&!dense?'\n'+model:''),
@@ -998,8 +1076,9 @@ reg('topo', function(){
           link_parent:n.parent, link_ev:n.parent_evidence||'',
           downlink:n.downlink||null,
           mv:mv,   // U22: 时刻态 (供 tooltip/标签图标用; ⚠️ 必须在 data 内)
+          sparse:isSparse,
           inactive:!online},
-        classes:onPath?(dt+' onpath'+(mvCls?' '+mvCls:'')+(dense?' dense':'')+(online?'':' inactive')+(isGhost?' ghost-node':'')):(online?'offpath':'offpath inactive')
+        classes:onPath?(dt+' onpath'+(mvCls?' '+mvCls:'')+(dense?' dense':'')+(online?'':' inactive')+(isGhost?' ghost-node':'')+(isSparse?' sparse':'')+(isOrphan?' orphan-node':'')):(online?'offpath':'offpath inactive'),
       });
     }
     // ── U21 终端聚合徽章: 普通节点 + 特殊样式 ──
@@ -1249,6 +1328,12 @@ reg('topo', function(){
         {selector:'node.moment-silent', style:{'border-color':'#94a3b8','border-style':'dashed','border-width':1.5,'opacity':0.7}},
         // S3-C: 聚焦历史叠加 — ghost 节点 (历史链路段的父/中继, 灰淡) + ghost 边 (z 低于当前边)
         {selector:'node.ghost-node', style:{'opacity':0.35,'background-color':'#94a3b8','border-color':'#cbd5e1','border-width':1,'width':16,'height':16,'text-opacity':0.5}},
+        // ═══ R5-2 (2026-12-01 用户反馈"只出现一两帧的设备感觉不集中") ═══
+        // 稀疏设备 = 挂不到树 且 帧数 ≤ R_SPARSE_SEEN → 缩小 + 淡化 + 地址变淡 (悬停仍可看全)
+        // ⚠️ 必须排在上面所有 node.* 规则**之后** — Cytoscape 按顺序后者覆盖前者,
+        // 放在 dense/offpath/inactive 之前会被它们反向覆盖 (尺寸/透明度又被拉回去)
+        {selector:'node.sparse', style:{'width':14,'height':14,'opacity':0.5,'font-size':'8px',
+          'color':'#94a3b8','text-opacity':0.55,'border-width':1,'border-color':'#cbd5e1'}},
         {selector:'edge.ghost-edge', style:{'z-index':-1,'opacity':0.18,'line-style':'dashed','width':2,'line-color':'#94a3b8','target-arrow-color':'#94a3b8','target-arrow-shape':'none'}},
         // U13-C: 窗内非当前路径弱化 (同源多路径主次分明)
         {selector:'edge.route-alt', style:{'opacity':0.22,'line-style':'dashed','width':1.5}},
@@ -1817,6 +1902,7 @@ reg('topo', function(){
     if(S.topoT0!=null)params.push('time_start='+S.topoT0);
     if(S.topoT1!=null)params.push('time_end='+S.topoT1);
     A.get('/api/topology/link-history?aid='+histAid+(params.length?'&'+params.join('&'):'')).then(function(d){
+      if(!window.__rtAlive(myGen)) return;   // R6: 已切走 → 丢弃
       histSegs=d.segments||[];
       info.textContent=d.error||(histSegs.length+' 段链路证据');
       if(!histSegs.length){tl.innerHTML='<p class="empty">无链路证据帧</p>';return;}
@@ -2186,6 +2272,10 @@ reg('topo', function(){
     // 后端被 1.3s 的 /api/topology/graph 堵住时遮罩一直是 hidden → 用户看到的就是纯白。
     showTopoLoading();
     A.get('/api/import/status').then(function(s){
+      if(!window.__rtAlive(myGen)){   // R6: 已切走 → 丢弃 (否则会继续发 events 请求)
+        if(topoLoadTimer){clearInterval(topoLoadTimer);topoLoadTimer=null;}   // 遮罩计时器防泄漏
+        return;
+      }
       dataTotal=s.total||0;
       tsStart=s.ts_start;tsEnd=s.ts_end;  // tsStart/tsEnd 始终 = 抓包范围 (滑块比例/刻度条基准)
       if(curT==null)curT=tsStart+(tsEnd-tsStart)/2;  // U13 时刻游标初始 = 中点
@@ -2207,6 +2297,10 @@ reg('topo', function(){
     }).catch(function(e){
       // R5: status 请求失败也要收掉遮罩, 否则页面永远卡在加载态
       console.error('topo init status error:',e);
+      if(!window.__rtAlive(myGen)){   // R6: 已切走 → 不再碰 DOM (遮罩随页面已销毁)
+        if(topoLoadTimer){clearInterval(topoLoadTimer);topoLoadTimer=null;}
+        return;
+      }
       try{document.getElementById('tinfo').textContent='数据加载失败';}catch(_){}
       hideTopoLoading();
     });

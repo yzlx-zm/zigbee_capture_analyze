@@ -2,7 +2,7 @@
 // U3: 行内展开详情 (设备详情/邻居表/EUI64/LQI-RSSI)
 // U9: 端点统计 + 控制命令统计
 // U15: 控制命令 "📄 示例" 弹层 (帧分层解析视图) + "⬇️ 导出画像" (JSON+MD)
-import { S, A } from './state.js?v=20261201a';
+import { S, A } from './state.js?v=20261201b';
 
 function fmtTs(ts){ if(ts==null)return '-'; var d=new Date(ts*1000);
   // 时区修复 (08-13): 曾 getUTCHours (UTC 偏 8h) — 统一本地时间 (与抓包一致)
@@ -115,6 +115,8 @@ function openExport(aid){
 }
 
 reg('nodes',function(){
+  // R6 (2026-12-01): 路由代际 — 异步回调入口先比对, 切走后丢弃 (避免写已销毁的 #ntb 抛 TypeError)
+  var myGen = window.__rtGen;
   // U9 (2026-08-12): 精简 6 列 — 去掉 PAN/协调器/包类型 (拓扑页均有);
   // 新增厂商名/型号 (Basic Read Attr Rsp 提取, 免人工查型号)
   document.getElementById('mc').innerHTML='<div class="card"><h3>📋 节点列表</h3><div class="nodes-search">'
@@ -215,7 +217,12 @@ reg('nodes',function(){
     });
   }
 
-  function load(q,pan){A.get('/api/nodes?search='+(q||'')+'&pan='+(pan||'')).then(render);}
+  function load(q,pan){
+    A.get('/api/nodes?search='+(q||'')+'&pan='+(pan||'')).then(function(ns){
+      if(!window.__rtAlive(myGen)) return;   // R6: 已切走 → 丢弃 (#ntb 已销毁)
+      render(ns);
+    });
+  }
   document.getElementById('ngo').addEventListener('click',function(){load(document.getElementById('ns').value,S.topoPan)});
   load('',S.topoPan);
 });

@@ -1,7 +1,9 @@
 // timeline.js — 时间线页面模块 (ES module)
-import { S, A, sb, sr } from './state.js?v=20261201a';
+import { S, A, sb, sr } from './state.js?v=20261201b';
 
 reg('tl', function(){
+  // R6 (2026-12-01): 路由代际 — 异步回调入口先比对, 切走后丢弃 (避免写已销毁的 DOM 抛 TypeError)
+  var myGen = window.__rtGen;
   // Init state: remember last filter
   if(!S.tlPan) S.tlPan='';
   if(!S.tlNode) S.tlNode='';
@@ -132,6 +134,7 @@ reg('tl', function(){
   // U5: 类型下拉从实际数据动态生成 (硬编码 13 类型 → /api/packets/types 全量统计)
   function tlFillTypes(){
     A.get('/api/packets/types').then(function(t){
+      if(!window.__rtAlive(myGen)) return;   // R6: 已切走 → 丢弃 (sel 为 null 会抛 TypeError)
       if(!t||!t.types||!t.types.length)return;
       var sel=document.getElementById('tl-type');
       if(sel.options.length<=1){
@@ -184,6 +187,7 @@ reg('tl', function(){
     var sumUrl='/api/packets/summary'+(sp.length?'?'+sp.join('&'):'');
     // Fetch summary
     A.get(sumUrl).then(function(s){
+      if(!window.__rtAlive(myGen)) return;   // R6: 已切走 → 丢弃
       var el=document.getElementById('tl-summary');el.style.display='block';
       if(s.type==='device'){
         el.innerHTML='<b>设备 '+s.addr+'</b>: '+s.total_packets+' 包<br>'
@@ -198,6 +202,7 @@ reg('tl', function(){
     tlFillTypes();
     // Fetch packets
     A.get('/api/packets?'+params).then(function(d){
+      if(!window.__rtAlive(myGen)) return;   // R6: 已切走 → 丢弃 (替代页框/表格写入)
       var pkts=d.packets||[];tlTotal=d.total||pkts.length;
       var ctx=[panVal?'PAN='+panVal:'',nodeVal?'节点=0x'+nodeVal.toUpperCase():'',tf.ts0?'时间:'+tf.ts0+'~'+tf.ts1:''].filter(Boolean).join(' | ');
       document.getElementById('tl-stat').textContent='共 '+tlTotal+' 包'+(ctx?' ('+ctx+')':'');
@@ -331,6 +336,9 @@ reg('tl', function(){
     var step=500;
     function tryPage(off){
       A.get('/api/packets?'+tlQueryParams(step,off)).then(function(d){
+        // R6: 只挡异步翻页回调 — tlJumpFrame 是跨页入口 (诊断页/AI 侧边栏切到报文页后
+        // 300ms 调), 函数开头不能挡, 否则误杀合法跳转; 真正要挡的是"跳转途中用户又切走"。
+        if(!window.__rtAlive(myGen)) return;
         if(!d||!d.packets)return;
         var hitIdx=-1;
         for(var i=0;i<d.packets.length;i++){if(d.packets[i].id===peerId){hitIdx=off+i;break;}}
@@ -343,7 +351,11 @@ reg('tl', function(){
         }else{
           tlClearFiltersForJump(peerId);
         }
-      }).catch(function(){ tlClearFiltersForJump(peerId); });
+      }).catch(function(){
+        // R6: 切走后网络失败 → 不碰已销毁的表单 (tlClearFiltersForJump 会直接读 #tl-pan.value)
+        if(!window.__rtAlive(myGen)) return;
+        tlClearFiltersForJump(peerId);
+      });
     }
     tryPage(0);
   }
@@ -370,6 +382,7 @@ reg('tl', function(){
     var panel=document.getElementById('tl-detail');
     panel.innerHTML='<p class="text-dim text-center">加载中...</p>';
     A.get('/api/packets/'+pid).then(function(d){
+      if(!window.__rtAlive(myGen)) return;   // R6: 已切走 → 丢弃 (panel 已随页面销毁)
       if(!d||!d.layers){
         panel.innerHTML='<p class="text-danger text-center">无法加载帧详情</p>';
         return;
@@ -951,6 +964,7 @@ reg('tl', function(){
 
   // Fetch capture time range for display + set default clock-time dropdowns
   A.get('/api/import/status').then(function(st){
+    if(!window.__rtAlive(myGen)) return;   // R6: 已切走 → 丢弃 (tl-capture-info 已销毁)
     if(st.ts_start){tlCaptureStart=st.ts_start;tlCaptureEnd=st.ts_end;
       var capStartD=new Date(tlCaptureStart*1000);
       var capEndD=new Date(tlCaptureEnd*1000);
@@ -981,7 +995,10 @@ reg('tl', function(){
       // Auto-search after dropdowns are correct
       // U16 (2026-08-25 用户反馈): 进页面默认展示全部包 (无过滤全量), 不再等用户点查看;
       // topoPan/tlHasSearched 跳转联动仍在 (值会从 DOM 读, 此处只需无条件触发一次)
-      tlPage=1; setTimeout(function(){search()},50);
+      tlPage=1; setTimeout(function(){
+        if(!window.__rtAlive(myGen)) return;   // R6: 50ms 内又切走 → 不跑 search (元素已销毁)
+        search();
+      },50);
     }
   });
   // U5: 类型下拉页面加载即填充 (不依赖点查看; search() 内保留兜底)

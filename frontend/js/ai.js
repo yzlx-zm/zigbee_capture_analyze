@@ -3,7 +3,7 @@
 // ⚠️ localStorage 持久化: 刷新/重启后对话保留, 多会话历史列表
 // 阶段一 (2026-08-26): ①知识检索 (芯科 MCP, 无需 LLM key) + 统一对话入口意图分流;
 //   分析意图 → 引导文案 (阶段二: 范围解析 → 取数摘要 → LLM 对话, key 自备)
-import { A } from './state.js?v=20261201a';
+import { A } from './state.js?v=20261201b';
 
 const LS_KEY = 'zc_ai_sessions_v1';
 const MAX_SESSIONS = 20;

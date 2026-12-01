@@ -2,7 +2,7 @@
 // UI 对齐 (2026-08-04): L1-1/2/3/4 卡片统一模板 + None 防御 + 视觉规范 (.l1-card)
 // 2026-08-10 (U8-1): 四层 then 嵌套 → 检测器注册表 (数据驱动) —
 //   新增检测只需注册表加条目 + 一个 render 函数, 主流程 (Promise.all + renderH) 不动。
-import { S, A, fmtTs } from './state.js?v=20261201a';
+import { S, A, fmtTs } from './state.js?v=20261201b';
 
 // ── L1 卡片统一渲染工具 ──
 var CONF_TITLE = '置信度: 高=直接证据/中=帧模式/低=推断/不可判定=数据不足';
@@ -168,6 +168,10 @@ function summaryCard(checks) {
 }
 
 reg('diag', function () {
+  // R6 (2026-12-01): 路由代际 — 本页所有异步回调入口先比对, 切走后整个回调丢弃。
+  // ⚠️ 必须放回调最前面而不是只挡 renderH(): hitDevices 是模块级共享 (reg 闭包外),
+  // 迟到回调若先执行 m.render() 仍会把命中设备写进当前页的事件链卡片。
+  var myGen = window.__rtGen;
   document.getElementById('mc').style.padding = '16px';
   // ⚠️ 2026-08-05 修复: 摘要区被 innerHTML 重建覆盖 (先填旧 DOM 再整体重渲)
   // 改用注释占位 + 统一渲染; 2026-08-06 摘要独立渲染:
@@ -557,10 +561,11 @@ reg('diag', function () {
     var q = diagPan ? ('?pan=' + diagPan) : '';
     MODULES.forEach(function (m) {
       withTimeout(A.get(m.api + q), 15000).then(function (d) {
+        if (!window.__rtAlive(myGen)) return;   // R6: 已切走 → 丢弃 (不写 sections/checks)
         var html = m.render(d, checks);
         if (html) sections[m.key] = html;   // 存 slot 而非追加
       }).catch(function () { /* 单模块失败/超时不阻塞 (原嵌套 catch 链行为) */ })
-        .then(function () { renderH(); });  // 每模块 settle 后即渲染 (渐进)
+        .then(function () { if (window.__rtAlive(myGen)) renderH(); });  // 每模块 settle 后即渲染 (渐进)
     });
     renderOffline(diagPan);
   }
@@ -576,6 +581,7 @@ reg('diag', function () {
   // ⚠️ 修复 (2026-08-28 CDP 实测): 首次进入 rt() 已清空 mc, select 尚不存在 —
   // 曾直接 return 导致 loadDiag 永不执行, 页面恒空白; 先 renderH 渲染 header 再填选项
   A.get('/api/diag/pans').then(function (d) {
+    if (!window.__rtAlive(myGen)) return;   // R6: 已切走 → 丢弃 (否则会再发 4 个检测请求)
     var sel = document.getElementById('diag-pan');
     if (!sel) { renderH(); sel = document.getElementById('diag-pan'); }
     if (!sel) { loadDiag(); return; }
@@ -599,6 +605,7 @@ reg('diag', function () {
     diagPan = sel.value;
     loadDiag();
   }).catch(function () {
+    if (!window.__rtAlive(myGen)) return;   // R6: 已切走 → 丢弃
     var sel = document.getElementById('diag-pan');
     if (sel) sel.innerHTML = '<option value="">全部 PAN</option>';
     loadDiag();
@@ -614,6 +621,7 @@ reg('diag', function () {
 
   function renderOffline(pan) {
     A.get('/api/diag/offline' + (pan ? ('?pan=' + pan) : '')).then(function (d) {
+      if (!window.__rtAlive(myGen)) return;   // R6: 已切走 → 丢弃
       var devs = d.devices || [];
       if (!devs.length) {
         offlineHtml += '<div class="card empty">'
@@ -678,6 +686,9 @@ reg('diag', function () {
       }
       renderH();
     }).catch(function (e) {
+      // R6: 这里原来是「renderH(); #mc.innerHTML += 错误卡」— 切页后追加会写进别人的页面,
+      // 必须整段丢弃 (不能只挡 renderH)。
+      if (!window.__rtAlive(myGen)) return;
       renderH(); document.getElementById('mc').innerHTML += '<div class="card text-danger">诊断数据加载失败: ' + e.message + '</div>';
     });
   }
@@ -706,17 +717,21 @@ reg('diag', function () {
   function loadLearn(force) {
     if (learnData && !force) { renderLearn(); return; }
     A.get('/api/cases/scenarios').then(function (s) {
+      if (!window.__rtAlive(myGen)) return Promise.reject('stale');  // R6: 已切走 → 中断链
       learnData = s;
       SCENARIO_TOTAL = s.total || SCENARIO_TOTAL;
       return A.get('/api/cases');
     }).then(function (c) {
+      if (!window.__rtAlive(myGen)) return Promise.reject('stale');
       learnCases = c.cases || [];
       learnRootCauses = c.root_cause_suggestions || [];
       return A.get('/api/cases/gaps');
     }).then(function (g) {
+      if (!window.__rtAlive(myGen)) return;
       learnGaps = g;
       renderLearn();
     }).catch(function (e) {
+      if (!window.__rtAlive(myGen) || e === 'stale') return;   // R6: 切走不写错误卡
       learnHtml = '<div class="card text-danger">案例库加载失败: ' + escHtml(e.message || e) + '</div>';
       renderH();
     });
@@ -847,6 +862,7 @@ reg('diag', function () {
         var id = this.dataset.delCase;
         if (!confirm('删除案例 ' + id + '? (素材副本一并删除)')) return;
         fetch('/api/cases/' + id, { method: 'DELETE' }).then(function (r) { return r.json(); }).then(function (d) {
+          if (!window.__rtAlive(myGen)) return;   // R6: 已切走 → 丢弃
           if (d.ok) { learnData = null; loadLearn(); }  // 强刷
           else alert(d.error || '删除失败');
         });
@@ -858,6 +874,7 @@ reg('diag', function () {
       atts[k].addEventListener('click', function () {
         var id = this.dataset.attachCase;
         A.post('/api/cases/' + id + '/attach-material', { source_path: '' }).then(function (d) {
+          if (!window.__rtAlive(myGen)) return;   // R6: 已切走 → 丢弃
           if (d.ok) { alert('素材副本已补'); learnData = null; loadLearn(); }
           else alert((d.error || '补素材失败') + ' — 提示: 先本地路径导入原素材包');
         });
@@ -872,6 +889,7 @@ reg('diag', function () {
           if (d.ok) {
             var t = setInterval(function () {
               A.get('/api/import/progress?task_id=' + d.task_id).then(function (p) {
+                if (!window.__rtAlive(myGen)) { clearInterval(t); return; }  // R6: 切走 → 停轮询
                 if (p.status === 'done') {
                   clearInterval(t); alert('导入完成: 新增 ' + (p.result ? p.result.added.length : 0) + ' / 跳过 ' + (p.result ? p.result.skipped.length : 0));
                   learnData = null; loadLearn();

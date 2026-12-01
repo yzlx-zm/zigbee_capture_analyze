@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>Zigbee 拓扑分析</title>
-<link rel="stylesheet" href="css/app.css?v=20261201a"></head>
+<link rel="stylesheet" href="css/app.css?v=20261201b"></head>
 <body>
 <script src="lib/cytoscape.min.js"></script>
 <nav id="nb"><span class="logo">📡 Zigbee 拓扑分析</span><div class="nt">
@@ -14,6 +14,12 @@
 // 路由引擎 (非模块 — inline 立即执行, 供后续 reg() 注册用)
 var R={}; function reg(n,h){R[n]=h}
 function rt(){var h=location.hash.slice(1)||'import';
+  // R6 (2026-12-01): 路由代际号 — 每次切页 +1。各页面 reg() 开头捕获自己的代际,
+  // 异步回调执行前用 window.__rtAlive(myGen) 比对: 不一致 = 已切走 → 整个回调丢弃。
+  // 根因: 这里清空 #mc 但不通知旧页面, 诊断页 9 个并发请求 (每个 15s 超时) 回来时
+  // 调 renderH() 写整个 #mc → 覆盖当前页 (导航在拓扑、内容是诊断)。
+  // ⚠️ 只在异步回调入口判断, 不动同步渲染路径 (switchView / 用户点击 tab 必须照常)。
+  window.__rtGen=(window.__rtGen||0)+1;
   document.getElementById('mc').classList.toggle('mc-flat',h==='topo');
   document.querySelectorAll('.nt a').forEach(function(t){t.classList.toggle('on',t.dataset.r===h)});
   if((window.S||{}).verifyPassed===false||(window.S||{}).parserPassed===false){
@@ -25,8 +31,14 @@ function rt(){var h=location.hash.slice(1)||'import';
   }
   document.getElementById('mc').innerHTML='';if(R[h])R[h]();}
 window.addEventListener('hashchange',rt);
+// R6: 代际守卫 — 各页面 reg() 开头 var myGen=window.__rtGen; 异步回调第一行
+// if(!window.__rtAlive(myGen))return;  语义: 只有"自己仍是当前页"才允许继续。
+// 放回调**最前面** (不是只放在 renderH 前): 各页面有模块级共享状态
+// (diag 的 hitDevices / topo 的 cy,topoData,topoCacheKey), 迟到回调即使不渲染
+// 也会污染当前页的数据。丢弃整个回调才安全。
+window.__rtAlive=function(g){return g===window.__rtGen;};
 </script>
-<script type="module" src="js/app.js?v=20261201a"></script>
+<script type="module" src="js/app.js?v=20261201b"></script>
 <script>
 document.querySelectorAll('.nt a').forEach(function(t){t.addEventListener('click',function(e){e.preventDefault();location.hash=this.dataset.r})});
 // 状态栏初始化移到 js/app.js (module 内执行, 避免 A 未定义的时序问题)

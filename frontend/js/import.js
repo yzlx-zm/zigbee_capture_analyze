@@ -1,8 +1,11 @@
 // import.js — 导入页面模块 (ES module)
 // S1 自审 (2026-08-26, 用户需求): CSV 导入已删除, 只保留抓包导入 (pcap/cubx)
-import { S, A, sb, sbTask, sr, setProg, setErr, doPI, pollImport, fmtUbiquaSync } from './state.js?v=20261201a';
+import { S, A, sb, sbTask, sr, setProg, setErr, doPI, pollImport, fmtUbiquaSync } from './state.js?v=20261201b';
 
 reg('import',function(){
+  // R6 (2026-12-01): 路由代际 — 异步回调入口先比对, 切走后丢弃
+  // (⚠️ 不用它挡 pollImport: 那是全局后台任务, 切页后仍要更新顶栏状态)
+  var myGen = window.__rtGen;
   var h='<div class="card"><h3>📂 数据导入</h3>'
     +'<div class="file-drop" id="pdrop"><p>拖拽 .pcap / .cubx 文件到此处 (支持多选)</p><input type="file" id="pfinp" accept=".pcap,.pcapng,.cubx" multiple class="hidden"></div>'
     +'<button class="btn btn-o" id="plpath">或输入本地路径 (逗号分隔多个)...</button>'
@@ -51,8 +54,14 @@ reg('import',function(){
     +'<button class="btn btn-p mt-2" id="gotopo">查看拓扑 →</button> '
     +'<button class="btn btn-r mt-2" id="clr">清除数据</button></div>';
   document.getElementById('mc').innerHTML=h;
-  A.get('/api/import/last').then(function(d){if(d&&d.ok){sr(d,d.filename||'');}}).catch(function(){});
-  setTimeout(function(){loadKeyPanel();},200);
+  A.get('/api/import/last').then(function(d){
+    if(!window.__rtAlive(myGen)) return;   // R6: 已切走 → 丢弃 (sr 写 #sout)
+    if(d&&d.ok){sr(d,d.filename||'');}
+  }).catch(function(){});
+  setTimeout(function(){
+    if(!window.__rtAlive(myGen)) return;   // R6: 200ms 内又切走 → 不加载密钥面板
+    loadKeyPanel();
+  },200);
 
   // ── 本地路径导入 (后台任务 + 轮询真实进度; 失败内联显示, 不弹 alert) ──
   function importPath(url, paramName, p, fname, extra){
@@ -348,6 +357,10 @@ reg('import',function(){
   function clearKeyErr(){var el=document.getElementById('pk-err');if(el){el.textContent='';el.classList.add('hidden');}}
   function loadKeyPanel(flash){
     A.get('/api/keys').then(function(d){
+      // R6: 目标元素不在 → 丢弃。⚠️ 这里判**元素存在**而不是代际号: loadKeyPanel 会被
+      // state.js 上传完成时跨页调用 (window._loadKeyPanel), 用代际号会误杀那些合法调用。
+      // 页面切走后 #pkey-body 已被 rt() 清空销毁, 元素判断就是准确的"当前页是否还在"。
+      if(!document.getElementById('pkey-body')) return;
       var keys=d.keys||[],stats=d.stats;
       var h='';
       if(stats){var mt=stats.matched_keys||[];
