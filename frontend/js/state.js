@@ -1,11 +1,24 @@
 // state.js — 全局共享模块 (所有页面 import 此模块)
 // ES module: <script type="module"> 加载, import/export 原生隔离
 export const A={get:u=>fetch(u).then(r=>r.json()),post:(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json())};
-export const S={pkts:0,nodes:0,topo:null,topoPan:null,topoAddr:null,topoT0:null,topoT1:null};
+export const S={pkts:0,nodes:0,topo:null,topoPan:null,topoAddr:null,topoT0:null,topoT1:null,
+  // R5 (2026-12-01): 数据版本令牌 — 仅在**素材真的换了**时 +1 (导入新结果 / 清除数据)。
+  // 拓扑页用它判缓存是否还有效。不能直接用 S.pkts/S.nodes 判: 首次进拓扑页时若还没走过
+  // sr(), S.pkts 仍是 0; 去一趟导入页后变成 108324 → 键变化 → 明明数据没换却被判失效。
+  dataToken:0, dataFp:''};
 export function sb(m){var el=document.getElementById('sb');if(!el)return;el.textContent=m||'就绪';delete el.dataset.task;}
 export function setProg(msg,pct){var el=document.getElementById('prog');if(el){el.style.display=msg?'flex':'none';if(msg)el.classList.remove('prog-err');}var im=document.getElementById('imsg');if(im)im.textContent=msg||'';var bar=document.getElementById('pbar');if(bar){bar.style.display=(msg&&pct!=null)?'block':'none';}var fill=document.getElementById('pfill');if(fill){fill.style.width=(pct==null?0:pct)+'%';}var mc=document.getElementById('mc');if(mc)mc.classList.toggle('busy',!!msg);}
 export function setErr(msg){var el=document.getElementById('prog');if(el){el.style.display='flex';el.classList.add('prog-err');}var im=document.getElementById('imsg');if(im)im.textContent='❌ '+(msg||'导入失败');var mc=document.getElementById('mc');if(mc)mc.classList.remove('busy');}
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+// R5 (2026-12-01): 素材指纹变化 → 数据令牌 +1 (拓扑页据此判缓存失效)。
+// 指纹 = 包数+节点数: 只有"换成另一份素材"才会变; 同一份素材反复渲染 sr() 不会变
+// (导入页每次进入都会重放 /api/import/last → sr(), 令牌必须稳定, 否则缓存永远失效)。
+// ⚠️ 不带文件名: 拓扑页 init 只能从 /api/import/status 拿到 包数/节点数 (没有文件名),
+// 两边指纹口径必须一致, 否则第一次进导入页就会误判"素材换了"。
+export function markDataVersion(packets, nodes){
+  var fp=String(packets||0)+'/'+String(nodes||0);
+  if(fp!==S.dataFp){S.dataFp=fp;S.dataToken=(S.dataToken||0)+1;}
+}
 export function sr(d,fname){var el=document.getElementById('sout');if(!el)return;
   if(!d||d.ok===false){setErr((d&&d.error)||'导入失败');return;}
   el.style.display='block';
@@ -54,8 +67,16 @@ export function sr(d,fname){var el=document.getElementById('sout');if(!el)return
     h+='<p class="mt-1"><a class="btn btn-p btn-sm" href="/api/cubx/download?path='+encodeURIComponent(d.split_out_path)+'" download>⬇ 下载拆分产物 ('+((d.split_out_frames||0).toLocaleString())+' 帧)</a> <span class="t-10 text-dim">Ubiqua 打开复验用</span></p>';
   }
   document.getElementById('sdiv').innerHTML=h;
+  // R5 (2026-12-01): 素材指纹变化 → 数据令牌 +1 (拓扑页据此判缓存失效)。
+  // 指纹 = 文件名+包数+节点数: 只有"换成另一份素材"才会变; 同一份素材反复渲染 sr() 不会变。
+  markDataVersion(d.packets, d.nodes);
   S.pkts=d.packets||0;S.nodes=d.nodes||0;sb(S.pkts+'包 | '+S.nodes+'节点');
-  A.get('/api/topology/graph').then(function(td){S.topo=td});
+  // ⚠️ R5 (2026-12-01) 删除: 此处曾 A.get('/api/topology/graph') 预取写入 S.topo。
+  // 该端点无缓存且是 async 里跑同步 CPU 活 (108,324 包实测 1.3s), 独占事件循环 →
+  // 同时段内 transfer/status/keys 全部排队; 且 sr() 不只在导入完成时跑
+  // (import.js 的 /api/import/last 回调也调它 → 每进一次导入页就打一次)。
+  // S.topo 前端只有 topo.js 读, 拓扑页 loadData() 会自己写, 故删除不影响任何读取方。
+  // 详见 .scratch/verification/r5-topo/BASELINE.md
   // U17: AI 侧边栏上下文切换提示 (导入完成广播, ai.js 监听插入系统消息)
   window.dispatchEvent(new CustomEvent('zc:imported',{detail:{filename:fname||'',packets:d.packets||0}}));}
 // U20-H: Ubiqua 密钥同步结果文案 (密钥面板与导入结果卡共用, 口径一致)
@@ -129,6 +150,11 @@ function tick(){
     if(p&&p.status==='done'){
       _pdone=true;stopPoll();
       if(p.result){
+        // R5 (2026-12-01): 导入完成时无论当前在哪一页都更新包数/节点数 + 数据令牌 —
+        // 拓扑页用令牌判缓存是否失效; 在**别的页面**完成导入时 sr() 不会跑, 只能在这里更新。
+        markDataVersion(p.result.packets, p.result.nodes);
+        if(p.result.packets!=null)S.pkts=p.result.packets||0;
+        if(p.result.nodes!=null)S.nodes=p.result.nodes||0;
         if(onImportPage()){setProg('');sr(p.result,_pfname);if(_ponDone)_ponDone();}  // sr 内 sb() 覆盖为统计
         else sbTask('✅ 完成 · 点击查看','done');                                       // 非导入页仅提示, 不刷新
       }else{

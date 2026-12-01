@@ -2,7 +2,7 @@
 // U3: 行内展开详情 (设备详情/邻居表/EUI64/LQI-RSSI)
 // U9: 端点统计 + 控制命令统计
 // U15: 控制命令 "📄 示例" 弹层 (帧分层解析视图) + "⬇️ 导出画像" (JSON+MD)
-import { S, A } from './state.js';
+import { S, A } from './state.js?v=20261201a';
 
 function fmtTs(ts){ if(ts==null)return '-'; var d=new Date(ts*1000);
   // 时区修复 (08-13): 曾 getUTCHours (UTC 偏 8h) — 统一本地时间 (与抓包一致)

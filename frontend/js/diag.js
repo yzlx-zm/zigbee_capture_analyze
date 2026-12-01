@@ -2,7 +2,7 @@
 // UI 对齐 (2026-08-04): L1-1/2/3/4 卡片统一模板 + None 防御 + 视觉规范 (.l1-card)
 // 2026-08-10 (U8-1): 四层 then 嵌套 → 检测器注册表 (数据驱动) —
 //   新增检测只需注册表加条目 + 一个 render 函数, 主流程 (Promise.all + renderH) 不动。
-import { S, A, fmtTs } from './state.js';
+import { S, A, fmtTs } from './state.js?v=20261201a';
 
 // ── L1 卡片统一渲染工具 ──
 var CONF_TITLE = '置信度: 高=直接证据/中=帧模式/低=推断/不可判定=数据不足';

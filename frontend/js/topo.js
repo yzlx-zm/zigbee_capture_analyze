@@ -1,6 +1,6 @@
 // topo.js — 拓扑页面模块 (ES module)
 // reg('topo',...) 回调体 + 全部拓扑渲染/布局/事件逻辑
-import { S, A, sb, fmtTs } from './state.js';
+import { S, A, sb, fmtTs, markDataVersion } from './state.js?v=20261201a';
 
 // ── 模块私有变量 (不可被其他模块 import) ──
 let cy = null, topoData = null, hlNode = null;
@@ -19,6 +19,20 @@ let focusAid = null;  // S3: silentHidden 已删 (静默节点开关移除)
 let slideMode = false;  // S3-重构: 时刻模式 (拖动游标, 30s 证据窗) vs 全貌模式 (最近证据)
 let curT = null;   // U13 时刻游标 (当前时刻, 边按此过滤)   // U13-B 聚焦模式   // 静默/邻居边 状态 (模块级, 跨页面保留)
 let dataTotal = 0;    // 导入数据总帧数 (空态引导判断用)
+// ═══ R5 (2026-12-01 用户反馈"切回为什么还要等白屏") ═══
+// 拓扑数据缓存键: 切走再切回时, 条件没变就**直接用已有数据同步重画** (不发请求/不出遮罩)。
+// 失效条件 (任一变化即重新请求): 素材换了 (S.dataToken) / PAN 变了。
+// 时间窗**不在**失效条件里 — events 端点本来就不按时间窗取数 (拖动游标在前端本地过滤),
+// 实测改造前每次切回都传空时间窗重发一次 events, 纯浪费; 窗口只影响滑块/时刻游标, 由
+// applyWindowState() 同步。t0/t1 参数保留在键里, 是为了将来真按窗取数时自动失效。
+// ⚠️ 不能只看 S.topo 非空 — S.topo 曾被 state.js 的 /api/topology/graph 以**旧结构**写过,
+// 且换 PAN 后 S.topo 仍是旧 PAN 的数据; 必须比对完整键。
+// ⚠️ 也不用 S.pkts/S.nodes 判: 首次进拓扑页时若没走过 sr(), S.pkts 还是 0;
+// 去一趟导入页后变 108324 → 明明没换素材却被判失效 (实测会多发一次 events 请求)。
+let topoCacheKey = null;
+function curTopoKey(panVal, t0, t1){
+  return (S.dataToken||0)+'|'+(panVal||'')+'|'+(t0==null?'':t0)+'|'+(t1==null?'':t1);
+}
 // S3 (2026-08-28 用户选择): 路径色板优化 — 高区分度 8 色 (红蓝绿橙紫青黄粉,
 // 相邻 aid 撞色概率低; 曾暖色集中 #e74c3c/#e67e22/#f39c12/#e91e63 易混)
 const PATH_COLORS = ['#e6194B','#4363d8','#3cb44b','#f58231','#911eb4','#42d4f4','#d2a106','#f032e6'];
@@ -133,12 +147,6 @@ reg('topo', function(){
     +'<div id="off-frame"></div>'
     +'<div id="focus-bar" style="display:none"></div>'
     +'<div id="off-label">◌ 未关联 (无链路证据)</div>'
-    // U23: 冷算加载遮罩 (大包首次十几秒)
-    +'<div id="cy-load" class="cy-load hidden"><div class="cy-load-box">'
-      +'<div class="cy-load-spin">⏳</div>'
-      +'<div>正在计算拓扑…<span id="cy-load-sec"></span></div>'
-      +'<div class="cy-load-hint">大包首次加载需要十几秒; 之后走缓存会很快</div>'
-    +'</div></div>'
     +'</div>'
     // 底部面板 (路由路径链 + 层级树)
     +'<div id="bottom-panels">'
@@ -154,17 +162,31 @@ reg('topo', function(){
     +'<div id="bp-history" class="bp-body hidden"></div>'
     +'<div id="bp-neighbors" class="bp-body hidden"></div>'
     +'</div>'
-    +'</div></div>';
+    +'</div>'
+    // R5 (2026-12-01): 加载遮罩是 .page 的**直接子元素** (与左侧栏、右侧 col 平级) —
+    // 放进 .col 里不行: .col 带 .oh (overflow:hidden), 既盖不到左侧栏, 也会被裁切
+    +'<div id="cy-load" class="cy-load hidden"><div class="cy-load-box">'
+      +'<div class="cy-load-spin">⏳</div>'
+      +'<div class="cy-load-title">正在加载拓扑…<span id="cy-load-sec"></span></div>'
+      +'<div class="cy-load-bar"><i></i></div>'
+      +'<div class="cy-load-hint">首次加载需要几秒 (大包十几秒); 之后切回来会秒开</div>'
+    +'</div></div>'
+    +'</div>';
   document.getElementById('mc').innerHTML=h;
 
   // ═══ 状态变量 ═══
 
   // ═══ 数据加载 ═══
   // U23: 冷算加载遮罩 (大包 events 冷算 ~十几秒, 原先白屏像卡死)
+  // ⚠️ R5 (2026-12-01): 遮罩加到 .page 上 (盖住左侧栏/工具栏/画布), 不再只盖画布 —
+  // 首次进入时侧栏统计/PAN 列表同样为空, 只盖画布的话左右两部分观感不一致。
+  // 样式 .cy-load-block 让遮罩盖整个页面容器 (见 app.css)。
   var topoLoadTimer=null;
   function showTopoLoading(){
     var el=document.getElementById('cy-load'); if(!el)return;
     el.classList.remove('hidden');
+    var pg=el.closest?el.closest('.page'):null;
+    if(pg)pg.classList.add('cy-load-block');
     var t0=Date.now(), sec=document.getElementById('cy-load-sec');
     if(topoLoadTimer)clearInterval(topoLoadTimer);
     topoLoadTimer=setInterval(function(){
@@ -173,6 +195,8 @@ reg('topo', function(){
   }
   function hideTopoLoading(){
     var el=document.getElementById('cy-load'); if(el)el.classList.add('hidden');
+    var pg=el&&el.closest?el.closest('.page'):null;
+    if(pg)pg.classList.remove('cy-load-block');
     if(topoLoadTimer){clearInterval(topoLoadTimer);topoLoadTimer=null;}
   }
 
@@ -186,6 +210,7 @@ reg('topo', function(){
     A.get(url).then(function(d){
       expandedClusters={};   // U21: 数据重载 (换素材/换 PAN/重置) → 聚合展开状态归零
       topoData=d; S.topo=d;
+      topoCacheKey=curTopoKey(panVal, t0, t1);   // R5: 记下这份数据对应的过滤条件
       try{ if(callback) callback(d); }catch(e){ console.error('renderGraph error:',e); }
       try{ renderSidebar(d); }catch(e){ console.error('renderSidebar error:',e); }
       hideTopoLoading();
@@ -393,6 +418,9 @@ reg('topo', function(){
   // ═══ 空态引导 (A1): 按原因区分三层, 带操作按钮 ═══
   function showEmptyGuide(){
     var g=document.getElementById('cy-graph'); if(!g) return;
+    // R5: 空态要能看见 — 遮罩若还挂着 (无数据时 renderGraph 提前返回, loadData 的 hide 仍会跑)
+    // 这里保险再收一次, 避免空态提示被遮罩盖住
+    hideTopoLoading();
     // 保留 off-frame/off-label (后续 renderGraph 依赖)
     var off=document.getElementById('off-frame'), ol=document.getElementById('off-label');
     g.innerHTML='';
@@ -2115,25 +2143,72 @@ reg('topo', function(){
 
   // 获取抓包时间范围 + 时间线过滤窗口同步 (P2)
   var tlT0=null, tlT1=null;
-  A.get('/api/import/status').then(function(s){
-    dataTotal=s.total||0;
-    tsStart=s.ts_start;tsEnd=s.ts_end;  // tsStart/tsEnd 始终 = 抓包范围 (滑块比例/刻度条基准)
-    if(curT==null)curT=tsStart+(tsEnd-tsStart)/2;  // U13 时刻游标初始 = 中点
+
+  // R5 (2026-12-01): 时间窗/滑块状态恢复 — 缓存路径不发 /api/import/status, 也要把
+  // 时间窗(S.topoT0/T1)与时刻滑块(curT)对齐, 否则滑块停在初始 500 但图用旧 curT。
+  function applyWindowState(){
+    // R5: PAN 输入框回填 — 工具栏的 tpan 是新建的空 input, 但缓存的数据可能是某个 PAN 过滤后的;
+    // 不回填会出现"显示 7 节点 / 主PAN 0x237F, 但 PAN 输入框空着"的不一致
+    var pEl=document.getElementById('tpan');
+    if(pEl&&!pEl.value&&S.topoPan)pEl.value=S.topoPan;
     var t0n=topoTs(S.topoT0, tsStart), t1n=topoTs(S.topoT1, tsStart);
     if(t0n!=null&&t1n!=null&&t1n>t0n){tlT0=t0n;tlT1=t1n;}
     else if(t0n!=null){tlT0=t0n;}
     syncWinFromTimeline();
+    if(tlT0==null&&curT!=null&&tsEnd>tsStart){
+      var slW=document.getElementById('tsl'); if(slW)slW.value=tsToSlider(curT);
+    }
     updateTimeLabel();
+  }
 
-    // ═══ 初始加载 (U13 时刻游标: 全量加载含 link_snapshots, 拖动游标本地过滤) ═══
-    var initPan=S.topoPan||'';
-    loadData(initPan,function(d){
-      try{renderGraph(d);}catch(e){console.error(e);}
-      try{renderRoutePaths(d);}catch(e){console.error(e);}
-      // U21: 跳转定位到被聚合的终端 → 先展开其所在簇再高亮
-      try{if(S.topoAddr&&cy){var aid=parseInt(S.topoAddr,16);
-        if(ensureClusterVisible(aid))renderGraph(S.topo);
-        highlightNode(aid);}}catch(e){}
+  // R5: 缓存命中 = 数据存在 + 没被清空 + 过滤条件(素材/PAN/时间窗)与上次加载完全一致。
+  // S.topo===topoData 同时防"清空数据" (import.js 清空时把 S.topo 置 null) 和
+  // "S.topo 被别的端点以旧结构写过" 两种污染。
+  function topoCacheHit(panVal){
+    return !!(topoData&&topoCacheKey) && S.topo===topoData && topoCacheKey===curTopoKey(panVal);
+  }
+
+  var initPan=S.topoPan||'';
+  if(topoCacheHit(initPan)){
+    // ═══ 条件未变: 同步重画 (不发请求 / 不出遮罩) ═══
+    // U21 聚合展开状态 expandedClusters 故意**不清** — 用户切走前展开的簇, 切回来保持原样。
+    applyWindowState();
+    try{renderGraph(topoData);}catch(e){console.error('renderGraph(cache) error:',e);}
+    try{renderSidebar(topoData);}catch(e){console.error('renderSidebar(cache) error:',e);}
+    try{renderRoutePaths(topoData);}catch(e){console.error('renderRoutePaths(cache) error:',e);}
+    // U21: 跳转定位到被聚合的终端 → 先展开其所在簇再高亮
+    try{if(S.topoAddr&&cy){var aidC=parseInt(S.topoAddr,16);
+      if(ensureClusterVisible(aidC))renderGraph(topoData);
+      highlightNode(aidC);}}catch(e){}
+  }else{
+    // ═══ 首次进入 / 素材变了 / 换 PAN / 清空: 先亮遮罩, 再请求 ═══
+    // R5: showTopoLoading 必须在任何 await **之前** — 原实现里它在 status 回调内,
+    // 后端被 1.3s 的 /api/topology/graph 堵住时遮罩一直是 hidden → 用户看到的就是纯白。
+    showTopoLoading();
+    A.get('/api/import/status').then(function(s){
+      dataTotal=s.total||0;
+      tsStart=s.ts_start;tsEnd=s.ts_end;  // tsStart/tsEnd 始终 = 抓包范围 (滑块比例/刻度条基准)
+      if(curT==null)curT=tsStart+(tsEnd-tsStart)/2;  // U13 时刻游标初始 = 中点
+      // R5: 把当前素材指纹登记进数据令牌 — 拓扑页可能是第一个知道"现在是什么数据"的页面
+      // (用户直接刷新在 #topo 时, sr() 从未跑过)。与 sr()/tick() 共用同一指纹口径。
+      markDataVersion(s.total, s.nodes);
+      topoCacheKey=null;   // 令牌变了 → 本次必重新请求, 请求回来后写入新键
+      applyWindowState();
+
+      // ═══ 初始加载 (U13 时刻游标: 全量加载含 link_snapshots, 拖动游标本地过滤) ═══
+      loadData(initPan,function(d){
+        try{renderGraph(d);}catch(e){console.error(e);}
+        try{renderRoutePaths(d);}catch(e){console.error(e);}
+        // U21: 跳转定位到被聚合的终端 → 先展开其所在簇再高亮
+        try{if(S.topoAddr&&cy){var aid=parseInt(S.topoAddr,16);
+          if(ensureClusterVisible(aid))renderGraph(S.topo);
+          highlightNode(aid);}}catch(e){}
+      });
+    }).catch(function(e){
+      // R5: status 请求失败也要收掉遮罩, 否则页面永远卡在加载态
+      console.error('topo init status error:',e);
+      try{document.getElementById('tinfo').textContent='数据加载失败';}catch(_){}
+      hideTopoLoading();
     });
-  });
+  }
 });

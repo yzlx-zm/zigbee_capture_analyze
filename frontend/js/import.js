@@ -1,6 +1,6 @@
 // import.js — 导入页面模块 (ES module)
 // S1 自审 (2026-08-26, 用户需求): CSV 导入已删除, 只保留抓包导入 (pcap/cubx)
-import { S, A, sb, sbTask, sr, setProg, setErr, doPI, pollImport, fmtUbiquaSync } from './state.js';
+import { S, A, sb, sbTask, sr, setProg, setErr, doPI, pollImport, fmtUbiquaSync } from './state.js?v=20261201a';
 
 reg('import',function(){
   var h='<div class="card"><h3>📂 数据导入</h3>'

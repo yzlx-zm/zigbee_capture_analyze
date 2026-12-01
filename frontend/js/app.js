@@ -1,9 +1,11 @@
 // app.js — 路由引擎 + 模块引导
 // <script type="module" src="js/app.js"> 加载, 其他页面模块后续追加
-// ⚠️ 2026-08-25 修复: state.js 不得带版本号 — 曾 ?v=20260813k 导致浏览器把
-// './state.js?v=...' 与 './state.js' 当两个模块 → 双 S 实例 (window.S 与页面模块
-// S 不同步, topoT0/topoAddr 等跨模块状态全部失效 — 滑块/聚焦状态不同步根源)
-import { S, A, sb, fmtTs, sr, setProg, doPI } from './state.js';
+// ⚠️ state.js 的版本号规则 (2026-12-01 R5 修正): **所有** import 它的模块必须用**同一个**
+// ?v= — 只给部分模块加版本号会让浏览器把 './state.js?v=a' 和 './state.js' 当两个模块
+// → 双 S 实例 (2026-08-25 踩过: window.S 与页面模块 S 不同步, 跨模块状态全失效)。
+// 但完全不加版本号也不行: state.js 改动会被浏览器启发式缓存吃掉 (R5 实测旧文件仍在用,
+// 导致 1.3s 的旧请求复现)。改 state.js 时, 7 个 import 处统一递增。
+import { S, A, sb, fmtTs, sr, setProg, doPI } from './state.js?v=20261201a';
 
 // ── Re-expose to window for backwards-compat with remaining inline reg() callbacks ──
 // (逐步迁移各页面模块后删除)
@@ -11,7 +13,7 @@ window.S = S; window.A = A; window.sb = sb; window.fmtTs = fmtTs;
 window.sr = sr; window.setProg = setProg; window.doPI = doPI;
 
 // ── 页面模块静态导入 (确保所有 reg() 在 rt() 前完成) ──
-import './topo.js?v=20260924h';  // S3: 底部面板增强 (路径行点击聚焦/链路历史指针/邻居不对称+色带), 改版递增
+import './topo.js?v=20261201a';  // R5: 拓扑页切回走缓存 (不重发请求/不重建) + 遮罩实心全覆盖; 改版递增
 import './import.js?v=20260920a';  // U20: 撤回批量拆控件 (用户反馈), 保留窗口边界修复
 import './timeline.js?v=20260827e';  // S4: Security 层修复 + 详情帧号, 改版递增
 import './nodes.js?v=20260824a';  // 缓存破坏: 时区修复 + U9 重构, 改版递增
